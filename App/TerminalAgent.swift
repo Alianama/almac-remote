@@ -353,15 +353,26 @@ final class TerminalAgent: ObservableObject {
         AppLog.log("agent run target=\(model.agentTitle(id)) auto=\(auto) cmd=\(cmd)")
         model.agentSend(id, cmd)
         runTask = Task {
-            // Wait until the terminal has been quiet for ~1.5s (max 90s): there
-            // is no reliable "command finished" signal over a plain pty.
+            // No reliable "command finished" signal over a plain pty, so: done when
+            // quiet AND the last line looks like a shell prompt (long commands like
+            // `du` stay silent for ages but have no prompt yet). Fallback: quiet 45s
+            // (interactive/odd prompt). Hard cap 10 min.
+            func atPrompt(_ t: String) -> Bool {
+                guard let l = t.split(separator: "\n", omittingEmptySubsequences: true).last?
+                    .trimmingCharacters(in: .whitespaces), let c = l.last else { return false }
+                return "$#%>❯➜".contains(c)
+            }
             var last = before.joined(separator: "\n"), quietSince = Date(), started = Date()
-            while !Task.isCancelled, Date().timeIntervalSince(started) < 90 {
+            while !Task.isCancelled, Date().timeIntervalSince(started) < 600 {
                 try? await Task.sleep(nanoseconds: 300_000_000)
                 guard let now = model.agentLines(id) else { break }
                 let joined = now.joined(separator: "\n")
                 if joined != last { last = joined; quietSince = Date() }
-                else if Date().timeIntervalSince(quietSince) > 1.5, Date().timeIntervalSince(started) > 0.8 { break }
+                else {
+                    let quiet = Date().timeIntervalSince(quietSince)
+                    if quiet > 1.5, Date().timeIntervalSince(started) > 0.8, atPrompt(joined) { break }
+                    if quiet > 45 { break }
+                }
             }
             guard !Task.isCancelled else { return }
             runTask = nil

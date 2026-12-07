@@ -476,11 +476,17 @@ enum AIAssistant {
             ? URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("askai-\(UUID().uuidString).txt")
             : nil
 
+        guard FileManager.default.isExecutableFile(atPath: bin), !bin.contains("\0") else {
+            return .failure(AIAssistantError(message: String(format: t("AskAI.NotInstalled"), provider.displayName)))
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: bin)
         let streaming = provider == .claude && onPartial != nil
+        // Foundation raises an uncatchable NSException (crash) on NUL bytes in
+        // arguments — terminal output can contain them — so strip them.
         process.arguments = args(for: provider, bin: bin, prompt: prompt, model: model, outputFile: outputFile,
                                  resumeToken: resumeToken, stream: streaming)
+            .map { $0.replacingOccurrences(of: "\0", with: "") }
         if !extraEnv.isEmpty {
             var env = ProcessInfo.processInfo.environment
             for (key, value) in extraEnv { env[key] = value }
