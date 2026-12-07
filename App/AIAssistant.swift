@@ -126,7 +126,51 @@ struct AIChatSession: Identifiable, Codable {
 /// is safe to message (`.terminate()`) from any thread.
 final class AIAskHandle: @unchecked Sendable {
     fileprivate weak var process: Process?
-    func cancel() { process?.terminate() }
+    fileprivate(set) var cancelled = false
+    fileprivate var timedOut = false
+    func cancel() { cancelled = true; process?.terminate() }
+}
+
+/// Thread-safe accumulator for a subprocess pipe. With `parseDeltas`, it also
+/// splits the Claude stream-json feed into lines and returns the text so far
+/// each time a `text_delta` arrives.
+final class StreamBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    private var pending = Data()
+    private var streamed = ""
+
+    var text: String { lock.lock(); defer { lock.unlock() }; return String(decoding: data, as: UTF8.self) }
+
+    @discardableResult
+    func append(_ d: Data, parseDeltas: Bool) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        data.append(d)
+        guard parseDeltas else { return nil }
+        pending.append(d)
+        var changed = false
+        while let nl = pending.firstIndex(of: 0x0A) {
+            let line = pending[pending.startIndex..<nl]
+            pending.removeSubrange(pending.startIndex...nl)
+            guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                  obj["type"] as? String == "stream_event",
+                  let ev = obj["event"] as? [String: Any],
+                  ev["type"] as? String == "content_block_delta",
+                  let delta = ev["delta"] as? [String: Any],
+                  delta["type"] as? String == "text_delta",
+                  let piece = delta["text"] as? String else { continue }
+            streamed += piece
+            changed = true
+        }
+        return changed ? streamed : nil
+    }
+}
+
+/// `t()` with an English fallback — new strings work in every language
+/// (shown in English) without editing all three .strings files.
+func tf(_ key: String, _ fallback: String) -> String {
+    let v = t(key)
+    return v == key ? fallback : v
 }
 
 /// Runs an installed AI CLI non-interactively for a single Q&A prompt.
@@ -183,10 +227,14 @@ enum AIAssistant {
     /// Verified directly: `claude -p --resume <id>` and
     /// `codex exec resume <id> <prompt>` both recall prior turns correctly.
     private static func args(for provider: AIProvider, bin: String, prompt: String, model: String,
-                              outputFile: URL?, resumeToken: String?) -> [String] {
+                              outputFile: URL?, resumeToken: String?, stream: Bool = false) -> [String] {
         switch provider {
         case .claude:
-            var a = ["-p", prompt, "--output-format", "json"]
+            var a = ["-p", prompt]
+            // stream-json + partial messages = live text_delta events; the final
+            // `result` line carries the same fields as the plain json envelope.
+            a += stream ? ["--output-format", "stream-json", "--include-partial-messages", "--verbose"]
+                        : ["--output-format", "json"]
             // `--restricted` only exists in newer Claude Code builds; older ones
             // exit with "error: unknown option '--restricted'" and the whole ask
             // fails. Fall back to the long-standing `--permission-mode plan`,
@@ -362,10 +410,58 @@ enum AIAssistant {
 
     struct AIAskAnswer { var text: String; var usage: AIUsageStats?; var sessionToken: String? }
 
+    /// Public entry. Adds two things the one-shot runner lacks: live partial
+    /// text (`onPartial`, Claude only) and one automatic retry without
+    /// `--resume` when the CLI no longer knows the stored session id.
     static func ask(_ provider: AIProvider, prompt: String, model: String = "",
                      cliPath: String? = nil, extraEnv: [String: String] = [:],
                      resumeToken: String? = nil,
-                     handle: AIAskHandle? = nil) async -> Result<AIAskAnswer, AIAssistantError> {
+                     handle: AIAskHandle? = nil,
+                     retryPrompt: String? = nil,
+                     onPartial: (@Sendable (String) -> Void)? = nil) async -> Result<AIAskAnswer, AIAssistantError> {
+        var result = await runOnce(provider, prompt: prompt, model: model, cliPath: cliPath, extraEnv: extraEnv,
+                                   resumeToken: resumeToken, handle: handle, onPartial: onPartial)
+        if resumeToken != nil, case .failure(let e) = result, handle?.cancelled != true,
+           e.message.range(of: "no conversation found|session.*not found|could not resume|invalid session",
+                           options: [.regularExpression, .caseInsensitive]) != nil {
+            // `retryPrompt` lets the caller re-send full context (instructions + history),
+            // since the CLI no longer remembers any of it.
+            result = await runOnce(provider, prompt: retryPrompt ?? prompt, model: model, cliPath: cliPath, extraEnv: extraEnv,
+                                   resumeToken: nil, handle: handle, onPartial: onPartial)
+        }
+        if case .failure(let e) = result { return .failure(AIAssistantError(message: friendly(e.message, provider))) }
+        return result
+    }
+
+    /// Turns the CLI's raw stderr into something a user can act on.
+    private static func friendly(_ rawIn: String, _ provider: AIProvider) -> String {
+        // Drop harmless "Warning: ..." lines so they don't bury the real error.
+        let raw = rawIn.components(separatedBy: "\n")
+            .filter { !$0.hasPrefix("Warning:") }.joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let l = raw.lowercased()
+        let name = provider.displayName
+        if l.contains("not logged in") || l.contains("please run /login") || l.contains("invalid api key")
+            || l.contains("authentication") || l.contains("401") || l.contains("unauthorized") {
+            return String(format: tf("AskAI.ErrAuth", "%@ is not signed in. Open a Terminal, run the CLI once and sign in, then try again."), name)
+        }
+        if l.contains("rate limit") || l.contains("429") || l.contains("usage limit") || l.contains("overloaded") {
+            return String(format: tf("AskAI.ErrRate", "%@ hit a usage or rate limit. Wait a bit, or pick another model/provider."), name) + "\n\n" + raw
+        }
+        if l.contains("timed out") {
+            return tf("AskAI.ErrTimeout", "No answer within the time limit. Try again or ask something shorter.")
+        }
+        if l.contains("model") && (l.contains("not found") || l.contains("invalid") || l.contains("unknown") || l.contains("unrecognized")) {
+            return tf("AskAI.ErrModel", "That model name was rejected by the CLI. Pick another model, or fix the name in Settings > AI.") + "\n\n" + raw
+        }
+        return raw.isEmpty ? tf("AskAI.ErrEmpty", "The CLI returned nothing. Check that it works in a Terminal.") : raw
+    }
+
+    private static func runOnce(_ provider: AIProvider, prompt: String, model: String = "",
+                     cliPath: String? = nil, extraEnv: [String: String] = [:],
+                     resumeToken: String? = nil,
+                     handle: AIAskHandle? = nil,
+                     onPartial: (@Sendable (String) -> Void)? = nil) async -> Result<AIAskAnswer, AIAssistantError> {
         let bin: String
         if let cliPath, !cliPath.isEmpty {
             bin = cliPath
@@ -382,7 +478,9 @@ enum AIAssistant {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: bin)
-        process.arguments = args(for: provider, bin: bin, prompt: prompt, model: model, outputFile: outputFile, resumeToken: resumeToken)
+        let streaming = provider == .claude && onPartial != nil
+        process.arguments = args(for: provider, bin: bin, prompt: prompt, model: model, outputFile: outputFile,
+                                 resumeToken: resumeToken, stream: streaming)
         if !extraEnv.isEmpty {
             var env = ProcessInfo.processInfo.environment
             for (key, value) in extraEnv { env[key] = value }
@@ -392,19 +490,45 @@ enum AIAssistant {
         let stderr = Pipe()
         process.standardOutput = stdout
         process.standardError = stderr
+        // Without this the CLI waits ~3s for piped stdin and prints a warning.
+        process.standardInput = FileHandle.nullDevice
         handle?.process = process
+
+        // Drain both pipes while the process runs (a big answer can no longer
+        // fill the OS pipe buffer and deadlock), and surface Claude's text
+        // deltas live.
+        let outBuf = StreamBuffer(), errBuf = StreamBuffer()
+        stdout.fileHandleForReading.readabilityHandler = { fh in
+            let d = fh.availableData
+            guard !d.isEmpty else { return }
+            if let partial = outBuf.append(d, parseDeltas: streaming) { onPartial?(partial) }
+        }
+        stderr.fileHandleForReading.readabilityHandler = { fh in
+            let d = fh.availableData
+            if !d.isEmpty { _ = errBuf.append(d, parseDeltas: false) }
+        }
+        // Watchdog: a hung CLI would otherwise leave the spinner up forever.
+        let watchdog = DispatchWorkItem { [weak process] in
+            if let p = process, p.isRunning { handle?.timedOut = true; p.terminate() }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 300, execute: watchdog)
 
         return await withCheckedContinuation { continuation in
             process.terminationHandler = { proc in
+                watchdog.cancel()
+                stdout.fileHandleForReading.readabilityHandler = nil
+                stderr.fileHandleForReading.readabilityHandler = nil
                 defer { if let outputFile { try? FileManager.default.removeItem(at: outputFile) } }
-                // ponytail: reads the whole pipe in one shot after exit, which can
-                // deadlock if a response is large enough to fill the OS pipe buffer
-                // before the process exits. Fine for a short Q&A answer; switch to
-                // an incremental readabilityHandler if responses grow past ~64KB.
-                let outText = String(data: stdout.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let errText = String(data: stderr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                outBuf.append(stdout.fileHandleForReading.readDataToEndOfFile(), parseDeltas: false)
+                errBuf.append(stderr.fileHandleForReading.readDataToEndOfFile(), parseDeltas: false)
+                var outText = outBuf.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let errText = (handle?.timedOut == true ? "timed out" : errBuf.text)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if streaming {
+                    // Keep only the final `result` event; parseClaudeJSON reads it as-is.
+                    outText = outText.components(separatedBy: "\n")
+                        .last { $0.contains("\"type\":\"result\"") } ?? ""
+                }
 
                 if let outputFile, proc.terminationStatus == 0,
                    let fileText = try? String(contentsOf: outputFile, encoding: .utf8) {
@@ -423,6 +547,12 @@ enum AIAssistant {
                         if let parsed = parseClaudeJSON(outText) {
                             continuation.resume(returning: .success(
                                 AIAskAnswer(text: parsed.text, usage: parsed.usage, sessionToken: parsed.sessionID)))
+                        } else if let d = outText.data(using: .utf8),
+                                  let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                                  o["is_error"] as? Bool == true {
+                            // The CLI ran but reported an error (auth, model, limit...) —
+                            // show its message, not the raw JSON envelope.
+                            continuation.resume(returning: .failure(AIAssistantError(message: (o["result"] as? String) ?? outText)))
                         } else {
                             // Unexpected shape (e.g. a future CLI version) — still
                             // surface *something* rather than fail silently.

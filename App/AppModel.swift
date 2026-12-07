@@ -191,6 +191,9 @@ final class AppModel: ObservableObject {
     /// the node instead of just reverting attribute edits on it.
     @Published var editingIsNewConnection: Bool = false
     @Published var showAskAI: Bool = false
+    /// Inside the AI panel: false = Chat, true = Agent (types commands into a terminal tab).
+    @Published var agentMode: Bool = false
+    let agent = TerminalAgent()
     /// User-draggable width of the Ask AI panel, like the sidebar's own resize
     /// handle. No `didSet` persist-on-every-mutation on purpose — the drag
     /// handle updates this on every pixel of mouse movement, and a native

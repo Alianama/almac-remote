@@ -276,7 +276,33 @@ struct AISettings: View {
             .padding(.bottom, 6)
             AIProviderSettingsView(provider: selectedProvider)
                 .id(selectedProvider) // reset per-provider @State (new-model fields) on tab switch
+            Divider()
+            AgentInstructionsSettings()
         }
+    }
+}
+
+/// Standing instructions for the Terminal Agent, added to its built-in rules
+/// and kept across launches.
+struct AgentInstructionsSettings: View {
+    @AppStorage("agentExtraInstructions") private var extra = ""
+    @State private var showBuiltIn = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(tf("Agent.SettingsTitle", "Terminal Agent: standing instructions")).font(.headline)
+            Text(tf("Agent.SettingsNote", "Added to the agent's built-in rules every time. Example: \"These are RKE2 prod nodes. Never touch kube-system. Reply in Indonesian.\""))
+                .font(.caption2).foregroundStyle(.secondary)
+            TextEditor(text: $extra)
+                .font(.system(.callout, design: .monospaced))
+                .frame(height: 70)
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.secondary.opacity(0.3)))
+            DisclosureGroup(tf("Agent.BuiltIn", "Built-in rules (read-only)"), isExpanded: $showBuiltIn) {
+                Text(TerminalAgent.systemPrompt).font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .font(.caption)
+        }
+        .padding(14)
     }
 }
 

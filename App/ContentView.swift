@@ -222,8 +222,7 @@ struct ContentView: View {
             mainContent
             if model.showAskAI {
                 AskAIResizeHandle(width: $model.askAIPanelWidth, onEnd: model.persistAskAIPanelWidth)
-                AskAIPanel()
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                if model.agentMode { AgentPanel(agent: model.agent) } else { AskAIPanel() }
             }
         }
         .animation(.easeInOut(duration: 0.18), value: model.showAskAI)

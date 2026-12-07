@@ -27,6 +27,8 @@ struct AskAIPanel: View {
     /// Send the focused terminal's recent output along with the question.
     @State private var includeTerminal = false
     @State private var currentHandle: AIAskHandle?
+    /// Answer text received so far while the CLI is still streaming.
+    @State private var streamingText = ""
     /// Set right before cancelling, so the in-flight Task's completion
     /// silently discards the terminated process's result instead of posting
     /// a confusing "error" bubble for something the user asked to stop.
@@ -100,7 +102,7 @@ struct AskAIPanel: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Text(t("AskAI.Title")).font(model.themePalette == nil ? .headline : .system(.headline, design: .monospaced))
+            AIModePicker()
             Spacer()
             // A real drag-selection spanning every message bubble isn't
             // available in SwiftUI (each bubble is its own isolated
@@ -189,6 +191,7 @@ struct AskAIPanel: View {
         isCancelling = true
         currentHandle?.cancel()
         isRunning = false
+        streamingText = ""
     }
 
     private var canSend: Bool {
@@ -288,9 +291,13 @@ struct AskAIPanel: View {
                         bubble(msg).id(msg.id.uuidString)
                     }
                     if isRunning {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text(t("AskAI.Asking")).font(.caption).foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text(streamingText.isEmpty ? t("AskAI.Asking") : tf("AskAI.Writing", "Writing…"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            if !streamingText.isEmpty { MarkdownMessageView(text: streamingText) }
                         }
                         .id("running")
                     }
@@ -299,6 +306,7 @@ struct AskAIPanel: View {
             }
             .onChange(of: messages.count) { _, _ in scrollToEnd(proxy) }
             .onChange(of: isRunning) { _, _ in scrollToEnd(proxy) }
+            .onChange(of: streamingText) { _, _ in scrollToEnd(proxy, animated: false) }
             .onAppear { scrollToEnd(proxy, animated: false) }
         }
     }
@@ -374,6 +382,13 @@ struct AskAIPanel: View {
             .padding(8)
             .background(Color.red.opacity(0.12))
             .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius))
+            .overlay(alignment: .bottomTrailing) {
+                if msg.id == messages.last?.id, !isRunning,
+                   let q = messages.last(where: { $0.role == .user })?.text.components(separatedBy: "\n\n").first {
+                    Button(tf("AskAI.Retry", "Try again")) { input = q; send() }
+                        .buttonStyle(.bordered).controlSize(.small).padding(6)
+                }
+            }
             .contextMenu {
                 Button(t("AskAI.CopyResponse")) { copyToClipboard(msg.text) }
             }
@@ -505,6 +520,7 @@ struct AskAIPanel: View {
         }
         isRunning = true
         isCancelling = false
+        streamingText = ""
         let modelOverride = selectedModelID.isEmpty ? model.defaultModelID(for: provider) : selectedModelID
         let cliPath = model.aiCLIPath(for: provider)
         let extraEnv = model.aiEnvironment(for: provider)
@@ -517,10 +533,12 @@ struct AskAIPanel: View {
         Task {
             let result = await AIAssistant.ask(provider, prompt: sendPrompt, model: modelOverride,
                                                 cliPath: cliPath.isEmpty ? nil : cliPath, extraEnv: extraEnv,
-                                                resumeToken: resumeToken, handle: handle)
+                                                resumeToken: resumeToken, handle: handle,
+                                                onPartial: { text in Task { @MainActor in streamingText = text } })
             await MainActor.run {
                 currentHandle = nil
                 isRunning = false
+                streamingText = ""
                 guard !isCancelling else {
                     isCancelling = false
                     return
